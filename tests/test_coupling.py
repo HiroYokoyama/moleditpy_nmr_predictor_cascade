@@ -135,6 +135,40 @@ def test_aromatic_ortho_and_meta():
     assert by_c[6] == {("s", "")}  # benzylic CH3 is not coupled to the ring
 
 
+@pytest.mark.parametrize(
+    "smiles, carbons, expected",
+    [
+        ("Cc1ccccc1C", (2, 3, 4, 5), ("dd", "7.5, 1.5")),  # o-xylene
+        ("c1ccc2ccccc2c1", (0, 1, 2, 4), ("dd", "7.5, 1.5")),  # naphthalene
+        ("c1ccoc1", (0, 1, 2, 4), ("dd", "7.5, 1.5")),  # furan
+        ("Cc1ccc(Cl)cc1", (2, 3, 6, 7), ("d", "7.5")),
+    ],
+)
+def test_ortho_and_meta_partners_of_one_class_are_not_averaged(smiles, carbons, expected):
+    """Ring protons do not exchange: no 4.5 Hz mean of 7.5 and 1.5 Hz."""
+    by_c = _by_carbon(_mol(smiles))
+    for idx in carbons:
+        assert by_c[idx] == {expected}
+
+
+@pytest.mark.parametrize(
+    "smiles, expected",
+    [
+        ("C=C(C)C", {("s", "")}),
+        ("C=C1CCCCC1", {("s", "")}),
+        ("C=C(c1ccccc1)c1ccccc1", {("s", "")}),
+        ("C=C", {("s", "")}),
+        ("C=C=C(C)C", {("s", "")}),
+        ("C=O", {("s", "")}),
+        ("C=C(C)CC", {("d", "2.0")}),
+        ("C=C(C)C(=O)OC", {("d", "2.0")}),
+        ("C=NC", {("d", "2.0")}),
+    ],
+)
+def test_terminal_ch2_protons_split_only_when_the_far_end_differs(smiles, expected):
+    assert _by_carbon(_mol(smiles))[0] == expected
+
+
 def test_benzene_is_a_singlet():
     by_c = _by_carbon(_mol("c1ccccc1"))
     assert all(v == {("s", "")} for v in by_c.values())

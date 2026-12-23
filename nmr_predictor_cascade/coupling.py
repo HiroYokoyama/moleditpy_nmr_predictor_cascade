@@ -69,7 +69,8 @@ coupling               when                                          J (Hz)
 * Equivalent protons (same symmetry class) do not split each other, and
   couplings are averaged over each class — this is what fast rotation and
   ring flipping do, and it guarantees equivalent rows show the same
-  multiplet.
+  multiplet. Couplings of a rigid skeleton (ortho, meta, cis, trans) do not
+  exchange and are averaged only with their own kind.
 * Couplings below MIN_RESOLVED_J are dropped; sets within MERGE_TOLERANCE_J
   of each other are merged (a dd of 7.1 and 6.9 Hz is reported as a t).
 * Without a 3D conformer, ensure_3d() embeds one (RDKit ETKDG + MMFF) just
@@ -93,7 +94,9 @@ import math
 #: 1.0.0  couplings, multiplets, 1J(CH)
 #: 1.1.0  lorentzian_curve() for line broadening
 #: 1.1.1  exclude non-1H isotopes from proton coupling estimates
-COUPLING_MODULE_VERSION = "1.1.1"
+#: 1.1.2  ortho and meta couplings to one class stay apart; =CH2 protons are
+#:        equivalent when the far end of the double bond is symmetric
+COUPLING_MODULE_VERSION = "1.1.2"
 
 #: Default full width at half maximum (Hz) for line broadening.
 DEFAULT_LINEWIDTH_HZ = {"1H": 1.0, "13C": 2.0}
@@ -134,6 +137,9 @@ J_CH_SP3_INCREMENT = {"O": 16.0, "N": 8.0, "S": 13.0, "F": 24.0, "Cl": 25.0, "Br
 
 #: Protons on these elements exchange and are shown uncoupled.
 EXCHANGEABLE_PARENTS = {"O", "N", "S"}
+
+#: Couplings fixed by a rigid skeleton: never averaged with another kind.
+RIGID_KINDS = {"3J ortho", "4J meta", "3J cis", "3J trans"}
 
 #: Multiplet letter for n+1 lines.
 _LETTER = {1: "s", 2: "d", 3: "t", 4: "q", 5: "quint", 6: "sext", 7: "sept"}
@@ -346,13 +352,15 @@ def symmetry_classes(mol_h):
     """Equivalence class of every atom; equal numbers = equivalent atoms.
 
     Topological symmetry (RDKit canonical ranking without tie-breaking),
-    with one correction: the two protons of a terminal =CH2 are kept apart.
-    One is cis and one trans to the substituent, which the ranking cannot
-    see, and merging them would average 10 and 17 Hz into a fake 13.5 Hz.
+    with one correction: the two protons of a terminal =CH2 are kept apart
+    unless the other end of the double bond is symmetric (isobutene). One is
+    cis and one trans to the substituent, which the ranking cannot see, and
+    merging them would average 10 and 17 Hz into a fake 13.5 Hz.
     """
     from rdkit import Chem
 
-    classes = list(Chem.CanonicalRankAtoms(mol_h, breakTies=False))
+    ranks = list(Chem.CanonicalRankAtoms(mol_h, breakTies=False))
+    classes = list(ranks)
     offset = mol_h.GetNumAtoms()
     for atom in mol_h.GetAtoms():
         if atom.GetAtomicNum() != 1 or not atom.GetNeighbors():
@@ -362,9 +370,33 @@ def symmetry_classes(mol_h):
             not parent.GetIsAromatic()
             and _hybridization(parent) == "sp2"
             and _count_h_neighbours(parent) == 2
+            and not _far_end_is_symmetric(parent, ranks)
         ):
             classes[atom.GetIdx()] = offset + atom.GetIdx()  # a class of its own
     return classes
+
+
+def _far_end_is_symmetric(carbon, ranks):
+    """True if the double bond (or cumulene) of a =CH2 ends in two equal groups."""
+    previous, current, planar = None, carbon, False
+    while True:
+        following = [
+            b.GetOtherAtom(current)
+            for b in current.GetBonds()
+            if b.GetBondTypeAsDouble() == 2.0
+            and b.GetOtherAtomIdx(current.GetIdx()) != previous
+        ]
+        if len(following) != 1 or following[0].GetIdx() == carbon.GetIdx():
+            break
+        previous, current, planar = current.GetIdx(), following[0], not planar
+    if previous is None:
+        return False
+    if not planar:  # allene: the far groups lie in the plane between the two H
+        return True
+    groups = [n for n in current.GetNeighbors() if n.GetIdx() != previous]
+    if len(groups) == 1:  # C=N-R is bent; C=O has no group at all
+        return False
+    return len({ranks[n.GetIdx()] for n in groups}) <= 1
 
 
 def hh_multiplets(mol_h, couplings, classes=None):
@@ -374,7 +406,7 @@ def hh_multiplets(mol_h, couplings, classes=None):
     to ``symmetry_classes(mol_h)``.
 
     How: for each pair of equivalence classes (A, B), every coupling
-    between their members is collected. The J of the A-B set is the mean,
+    between their members is collected, the RIGID_KINDS separately. The J of the A-B set is the mean,
     and the number of B partners one A proton sees is
     (number of A-B couplings) / (size of A). That is the fast-exchange
     average and gives every member of A the same multiplet.
@@ -387,16 +419,17 @@ def hh_multiplets(mol_h, couplings, classes=None):
     for idx in protons:
         class_size[classes[idx]] = class_size.get(classes[idx], 0) + 1
 
-    between = {}  # (class A, class B) -> [J, ...]
+    between = {}  # (class A, class B, rigid kind or "") -> [J, ...]
     for c in couplings:
         a, b = classes[c["h1"]], classes[c["h2"]]
         if a == b:
             continue  # equivalent protons do not split each other
-        between.setdefault((a, b), []).append(c["j"])
-        between.setdefault((b, a), []).append(c["j"])
+        kind = c["kind"] if c["kind"] in RIGID_KINDS else ""
+        between.setdefault((a, b, kind), []).append(c["j"])
+        between.setdefault((b, a, kind), []).append(c["j"])
 
     sets_of_class = {}  # class A -> [(mean J, partners), ...]
-    for (a, _b), js in between.items():
+    for (a, _b, _kind), js in between.items():
         partners = max(1, int(round(len(js) / float(class_size.get(a, 1)))))
         sets_of_class.setdefault(a, []).append((sum(js) / len(js), partners))
 
