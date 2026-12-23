@@ -97,6 +97,29 @@ def prepare_molecule(mol):
     return Chem.AddHs(work, addCoords=_has_3d(work))
 
 
+def drawing_differs(drawn, mol) -> bool:
+    """True if the 2D drawing ``drawn`` and the 3D ``mol`` are different compounds.
+
+    Atoms, bonds and charges only; stereo that is not drawn is no difference.
+    An empty drawing (structure loaded in 3D) never differs.
+    """
+    from rdkit import Chem
+
+    if drawn is None or drawn.GetNumAtoms() == 0:
+        return False
+    try:
+        return len(
+            {
+                Chem.MolToSmiles(
+                    Chem.RemoveHs(prepare_molecule(m)), isomericSmiles=False
+                )
+                for m in (drawn, mol)
+            }
+        ) > 1
+    except CascadeError:
+        return True  # the drawing has invalid valences, the 3D structure has not
+
+
 def to_smiles(mol_h) -> str:
     """Isomeric SMILES of the heavy-atom skeleton (what the server expects)."""
     from rdkit import Chem
@@ -443,6 +466,23 @@ def mark_cis_trans(mol):
     return marked
 
 
+def _label_by_class(marked):
+    """Copy of a ``mark_cis_trans`` molecule whose isotopes are the class numbers.
+
+    The ranking knows E from Z and R from S, so an atom can only be matched to
+    an atom of the same class, also where two halves differ by stereo alone.
+    """
+    from rdkit import Chem
+
+    labelled = Chem.Mol(marked)
+    if labelled.GetNumConformers():
+        Chem.AssignStereochemistryFrom3D(labelled)
+    ranks = list(Chem.CanonicalRankAtoms(labelled, breakTies=False))
+    for atom, rank in zip(labelled.GetAtoms(), ranks):
+        atom.SetIsotope(rank + 1)
+    return labelled
+
+
 def _isotopes(mol) -> list:
     return sorted(atom.GetIsotope() for atom in mol.GetAtoms())
 
@@ -458,9 +498,9 @@ def map_server_atoms(server_mol, mol_h) -> dict:
     """Map server atom indices onto ``mol_h`` (both with explicit H).
 
     The server re-parses the SMILES, so its atom order need not match ours;
-    a full substructure match ties the two together. Stereo is ignored for
-    the match (it is the same molecule) so that a server that dropped a
-    stereo flag still maps.
+    a full substructure match ties the two together. Atoms are compared by
+    their class (graph, cis/trans, E/Z, R/S) first; stereo is ignored when
+    that fails, so that a server that dropped a stereo flag still maps.
     """
     if server_mol.GetNumAtoms() != mol_h.GetNumAtoms():
         raise CascadeError(
@@ -473,8 +513,12 @@ def map_server_atoms(server_mol, mol_h) -> dict:
     server_marked = mark_cis_trans(server_mol)
     host_marked = mark_cis_trans(coupling.ensure_3d(mol_h))
     match = ()
-    if _isotopes(server_marked) == _isotopes(host_marked):
-        match = host_marked.GetSubstructMatch(server_marked, useChirality=False)
+    for server_side, host_side in (
+        (_label_by_class(server_marked), _label_by_class(host_marked)),
+        (server_marked, host_marked),
+    ):
+        if not match and _isotopes(server_side) == _isotopes(host_side):
+            match = host_side.GetSubstructMatch(server_side, useChirality=False)
     if not match:
         match = mol_h.GetSubstructMatch(server_mol, useChirality=False)
     if not match:
@@ -526,12 +570,14 @@ def build_result(files: dict, mol_h, nucleus: str, symmetrize_shifts: bool = Tru
 
     data = []
     target_number = 1 if nucleus == "1H" else 6
-    for idx in sorted(shifts):
+    expected = {
+        atom.GetIdx()
+        for atom in mol_h.GetAtoms()
+        if atom.GetAtomicNum() == target_number
+        and atom.GetIsotope() in (0, 1 if nucleus == "1H" else 13)
+    }
+    for idx in sorted(expected.intersection(shifts)):
         atom = mol_h.GetAtomWithIdx(idx)
-        if atom.GetAtomicNum() != target_number:
-            continue
-        if atom.GetIsotope() not in (0, 1 if nucleus == "1H" else 13):
-            continue
         nbrs = atom.GetNeighbors()
         parent = nbrs[0].GetIdx() if atom.GetAtomicNum() == 1 and nbrs else idx
         data.append(
@@ -552,6 +598,7 @@ def build_result(files: dict, mol_h, nucleus: str, symmetrize_shifts: bool = Tru
     return {
         "nucleus": nucleus,
         "data": data,
+        "n_missing": len(expected - {item["idx"] for item in data}),
         "mol_with_h": mol_h,
         "n_conformers": parse_conformer_count(files.get("conformers_shift.csv", "")),
         "task_id": files.get("task_id", ""),

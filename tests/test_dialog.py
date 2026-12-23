@@ -27,6 +27,7 @@ if "pyvista" not in sys.modules:
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
+import nmr_predictor_cascade as plugin  # noqa: E402
 from nmr_predictor_cascade import coupling  # noqa: E402
 from nmr_predictor_cascade import result_dialog as rd  # noqa: E402
 from nmr_predictor_cascade.ui import PredictDialog  # noqa: E402
@@ -68,7 +69,8 @@ class FakeContext:
 
 
 @pytest.fixture
-def make_dialog(qapp):
+def make_dialog(qapp, monkeypatch, tmp_path):
+    monkeypatch.setattr(plugin, "SETTINGS_FILE", str(tmp_path / "settings.json"))
     made = []
 
     def factory(nucleus, settings=None):
@@ -175,6 +177,32 @@ def test_broadening_can_be_switched_off(make_dialog):
     assert ax.collections  # the vlines
 
 
+def test_display_choices_are_remembered(make_dialog):
+    plugin.save_settings({"nucleus": "13C"})
+    dlg, _ctx = make_dialog("1H")
+    dlg.multiplet_chk.setChecked(False)
+    dlg.broadening_chk.setChecked(False)
+    saved = plugin.load_settings()
+    assert saved["show_multiplets"] is False and saved["broadening"] is False
+    assert saved["nucleus"] == "13C"
+
+
+def test_missing_shifts_are_named_in_the_summary(qapp):
+    result, mol = _result("13C")
+    result["n_missing"] = 3
+    dlg = rd.ResultDialog(None, result, FakeContext(mol), {})
+    texts = [label.text() for label in dlg.findChildren(rd.QLabel)]
+    dlg.sel_timer.stop()
+    dlg.deleteLater()
+    assert "13C · 2 nuclei predicted · 3 without a shift in the CASCADE result" in texts
+
+
+def test_atoms_at_one_shift_are_not_called_equivalent(make_dialog):
+    dlg, _ctx = make_dialog("1H")
+    dlg.highlight_atom(0)
+    assert dlg.status_label.text().startswith("Selected 3 atoms at this shift")
+
+
 def test_broadening_off_from_settings(make_dialog):
     dlg, _ = make_dialog("1H", {"broadening": False, "spectrometer_mhz": 400.0})
     assert not dlg.broadening_chk.isChecked()
@@ -248,6 +276,32 @@ def test_predict_dialog_shows_what_is_sent(qapp):
     assert chosen["nucleus"] == "1H" and chosen["spectrometer_mhz"] == 600.0
     assert chosen["symmetrize"] is False
     dlg.deleteLater()
+
+
+@pytest.mark.parametrize("drawn, warned", [("OCC", False), ("CCN", True), (None, False)])
+def test_prediction_warns_when_the_drawing_was_edited(qapp, monkeypatch, drawn, warned):
+    from types import SimpleNamespace
+
+    from nmr_predictor_cascade import ui
+
+    shown = []
+
+    def fake_exec(dialog):
+        shown.append(not dialog.drawing_label.isHidden())
+        return 0
+
+    data = SimpleNamespace(
+        atoms={0: {}} if drawn else {},
+        to_rdkit_mol=lambda: Chem.MolFromSmiles(drawn),
+    )
+    window = ui.QDialog()
+    window.state_manager = SimpleNamespace(data=data)
+    context = SimpleNamespace(current_molecule=_ethanol(), get_main_window=lambda: window)
+    monkeypatch.setattr(ui.PredictDialog, "exec", fake_exec)
+    monkeypatch.setattr(ui, "_worker", None)
+    ui.start_prediction(context)
+    window.deleteLater()
+    assert shown == [warned]
 
 
 def test_esc_stops_selection_timer(make_dialog):

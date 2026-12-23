@@ -24,7 +24,7 @@ from PySide6.QtWidgets import (
     QVBoxLayout,
 )
 
-from . import PLUGIN_AUTHOR, PLUGIN_VERSION
+from . import PLUGIN_AUTHOR, PLUGIN_VERSION, load_settings, save_settings
 from . import coupling
 
 #: 13C observe frequency relative to 1H (gyromagnetic ratio).
@@ -105,6 +105,9 @@ class ResultDialog(QDialog):
         layout.setContentsMargins(12, 12, 12, 12)
         layout.setSpacing(8)
         summary = f"{self.nucleus} · {len(self.data)} nuclei predicted"
+        missing = result_data.get("n_missing", 0)
+        if missing:
+            summary += f" · {missing} without a shift in the CASCADE result"
         summary_label = QLabel(summary)
         summary_label.setWordWrap(True)
         layout.addWidget(summary_label)
@@ -256,12 +259,19 @@ class ResultDialog(QDialog):
 
     # -- spectrum --------------------------------------------------------
 
+    def _remember(self, key, value):
+        """Keep a display choice for the next prediction."""
+        self.settings[key] = value
+        saved = load_settings()
+        saved[key] = value
+        save_settings(saved)
+
     def _on_multiplet_toggled(self, checked):
-        self.settings["show_multiplets"] = bool(checked)
+        self._remember("show_multiplets", bool(checked))
         self.plot_spectrum()
 
     def _on_broadening_toggled(self, checked):
-        self.settings["broadening"] = bool(checked)
+        self._remember("broadening", bool(checked))
         self.linewidth_spin.setEnabled(bool(checked))
         self.plot_spectrum()
 
@@ -429,7 +439,7 @@ class ResultDialog(QDialog):
     # -- 3D highlighting -------------------------------------------------
 
     def highlight_atom(self, row_idx, persistent=True):
-        """Sphere + label on every atom of the signal at this row's shift."""
+        """Sphere + label on every atom at this row's shift."""
         if not 0 <= row_idx < len(self.data):
             return
         if not self._source_is_current():
@@ -506,7 +516,7 @@ class ResultDialog(QDialog):
             if persistent:
                 if len(matching) > 1:
                     self.status_label.setText(
-                        f"Selected equivalent peak: {len(matching)} atoms, {self.describe(target)}"
+                        f"Selected {len(matching)} atoms at this shift: {self.describe(target)}"
                     )
                 else:
                     self.status_label.setText(f"Selected {self.describe(target)}")

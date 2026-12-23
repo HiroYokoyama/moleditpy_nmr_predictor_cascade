@@ -388,6 +388,37 @@ def test_vinyl_protons_get_the_shift_of_their_own_side():
             assert item["j_text"].startswith("17.0" if cis else "10.0")
 
 
+@pytest.mark.parametrize("seed", [1, 2, 3])
+def test_e_and_z_halves_of_one_molecule_do_not_change_places(seed):
+    """(2E,5Z)-2,5-Heptadiene: the graph is symmetric, the molecule is not."""
+    server_mol = _embedded("C/C=C/C/C=C\\C")
+    archive = make_archive(server_mol, {0: 17.9, 2: 128.6, 4: 126.9, 6: 12.8})
+    host = _embedded("C/C=C\\C/C=C/C", seed=seed)  # the Z half comes first
+    result = cc.predict(host, "13C", opener=FakeServer(archive=archive))
+    ppm = {item["idx"]: item["ppm"] for item in result["data"]}
+    assert ppm == {0: 12.8, 2: 126.9, 4: 128.6, 6: 17.9}
+
+
+def test_nuclei_without_a_shift_are_counted():
+    server_mol = _embedded("CCO")
+    archive = make_archive(server_mol, {0: 18.22})
+    result = cc.predict(server_mol, "13C", opener=FakeServer(archive=archive))
+    assert result["n_missing"] == 1
+    archive = make_archive(server_mol, {3: 1.2, 4: 1.2, 5: 1.2, 6: 3.7})
+    result = cc.predict(server_mol, "1H", opener=FakeServer(archive=archive))
+    assert result["n_missing"] == 2  # one CH2 proton and the OH
+
+
+def test_drawing_differs_compares_atoms_bonds_and_charges():
+    ethanol = _embedded("CCO")
+    assert not cc.drawing_differs(Chem.MolFromSmiles("OCC"), ethanol)
+    assert not cc.drawing_differs(None, ethanol)
+    assert not cc.drawing_differs(Chem.Mol(), ethanol)
+    assert not cc.drawing_differs(Chem.MolFromSmiles("CC=CC"), _embedded("C/C=C/C"))
+    assert cc.drawing_differs(Chem.MolFromSmiles("CCN"), ethanol)
+    assert cc.drawing_differs(Chem.MolFromSmiles("CC[O-]"), ethanol)
+
+
 def test_atoms_are_matched_when_the_sides_are_unknown(monkeypatch):
     """No 3D structure for the host: any match is better than none."""
     monkeypatch.setattr(cc.coupling, "ensure_3d", lambda mol: mol)
