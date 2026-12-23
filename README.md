@@ -17,7 +17,7 @@ that predicts **1H** and **13C** NMR chemical shifts with
 > use it for structures you must keep confidential. An internet connection is
 > required.
 
-![1H result for methyl (E)-crotonate](https://raw.githubusercontent.com/HiroYokoyama/moleditpy_nmr_predictor_cascade/v2.0.4/img/main.png)
+![1H result for methyl (E)-crotonate](https://raw.githubusercontent.com/HiroYokoyama/moleditpy_nmr_predictor_cascade/v2.0.5/img/main.png)
 
 *Result dialog for methyl (E)-crotonate. The olefinic proton at 7.19 ppm is a dq
 (J = 17.0, 7.0 Hz). Screenshots use fixed example shifts to illustrate the UI.*
@@ -58,7 +58,7 @@ MoleditPy, then open **Analysis > NMR Prediction (CASCADE)...**.
    sent, and press **Send & Predict**. The job runs in the background and can be
    cancelled; completion time depends on the server.
 
-   ![The confirmation shown before anything is sent](https://raw.githubusercontent.com/HiroYokoyama/moleditpy_nmr_predictor_cascade/v2.0.4/img/confirm.png)
+   ![The confirmation shown before anything is sent](https://raw.githubusercontent.com/HiroYokoyama/moleditpy_nmr_predictor_cascade/v2.0.5/img/confirm.png)
 
 4. In the result window, hover or click peaks (or table rows) to highlight the
    atoms in 3D. **Graph Controls** set the ppm range, the multiplets and the
@@ -66,7 +66,7 @@ MoleditPy, then open **Analysis > NMR Prediction (CASCADE)...**.
 
 The choices are remembered in `settings.json` next to the plugin.
 
-![13C result for toluene](https://raw.githubusercontent.com/HiroYokoyama/moleditpy_nmr_predictor_cascade/v2.0.4/img/13c.png)
+![13C result for toluene](https://raw.githubusercontent.com/HiroYokoyama/moleditpy_nmr_predictor_cascade/v2.0.5/img/13c.png)
 
 *Toluene, 13C: carbon types and 1J(CH) next to the CASCADE shifts.*
 
@@ -90,7 +90,7 @@ OH, NH and SH protons are treated as exchanging (uncoupled). Spectra are drawn
 first-order. These are typical values for orientation, not a fit to a real
 spectrum.
 
-![Olefinic region at 400 MHz with 1 Hz lines](https://raw.githubusercontent.com/HiroYokoyama/moleditpy_nmr_predictor_cascade/v2.0.4/img/multiplets.png)
+![Olefinic region at 400 MHz with 1 Hz lines](https://raw.githubusercontent.com/HiroYokoyama/moleditpy_nmr_predictor_cascade/v2.0.5/img/multiplets.png)
 
 *The olefinic region of methyl (E)-crotonate at 400 MHz: the dq at 7.19 ppm and
 the d at 5.88 ppm.*

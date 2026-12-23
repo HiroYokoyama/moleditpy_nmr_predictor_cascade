@@ -35,6 +35,8 @@ import urllib.error
 import urllib.parse
 import urllib.request
 
+from . import coupling
+
 DEFAULT_SERVER = "https://nova.chem.colostate.edu"
 API_ROOT = "/v2/cascade"
 
@@ -322,6 +324,136 @@ def server_molecule(sdf_text: str):
     return mol
 
 
+def _is_amide_bond(nitrogen, carbon) -> bool:
+    """True for N-C(=O)R and N-C(=S)R: an amide turns slowly on the NMR scale.
+
+    Ureas and carbamates turn faster and give averaged signals.
+    """
+    if (
+        nitrogen.GetAtomicNum() != 7
+        or nitrogen.GetIsAromatic()
+        or carbon.GetAtomicNum() != 6
+        or carbon.GetIsAromatic()
+    ):
+        return False
+    others = [n for n in carbon.GetNeighbors() if n.GetIdx() != nitrogen.GetIdx()]
+    bonds = [b.GetBondTypeAsDouble() for b in carbon.GetBonds()]
+    return (
+        sorted(bonds) == [1.0, 1.0, 2.0]
+        and any(
+            n.GetAtomicNum() in (8, 16) and n.GetDegree() == 1 for n in others
+        )
+        and any(n.GetAtomicNum() in (1, 6) for n in others)
+    )
+
+
+def _rigid_ends(mol):
+    """``(atom, its two groups, far atom, groups there)`` of every rigid bond end.
+
+    Only ends that may carry two equal groups held cis and trans: a C=C or
+    C=N carbon, or the nitrogen of an amide.
+    """
+    ends = []
+    for bond in mol.GetBonds():
+        for near, far in (
+            (bond.GetBeginAtom(), bond.GetEndAtom()),
+            (bond.GetEndAtom(), bond.GetBeginAtom()),
+        ):
+            pair = [n for n in near.GetNeighbors() if n.GetIdx() != far.GetIdx()]
+            there = [n for n in far.GetNeighbors() if n.GetIdx() != near.GetIdx()]
+            if len(pair) != 2:
+                continue
+            order = bond.GetBondTypeAsDouble()
+            if order == 2.0 and near.GetAtomicNum() == 6:
+                if far.GetAtomicNum() == 6:
+                    rigid = len(there) == 2
+                else:  # oxime, hydrazone, imine; not N-H or an amidine
+                    rigid = (
+                        far.GetAtomicNum() == 7
+                        and len(there) == 1
+                        and there[0].GetAtomicNum() != 1
+                        and all(n.GetAtomicNum() in (1, 6) for n in pair)
+                    )
+            else:
+                rigid = (
+                    order == 1.0
+                    and _is_amide_bond(near, far)
+                    and all(n.GetAtomicNum() != 1 for n in pair)
+                )
+            if rigid:
+                ends.append(
+                    (
+                        near.GetIdx(),
+                        [n.GetIdx() for n in pair],
+                        far.GetIdx(),
+                        [n.GetIdx() for n in there],
+                    )
+                )
+    return ends
+
+
+def mark_cis_trans(mol):
+    """Copy of ``mol`` in which cis and trans groups are no longer equivalent.
+
+    RDKit ranks atoms by the graph alone, so the two methyls of (CH3)2C=CHR
+    get the same rank although one is cis and one trans to R, about 8 ppm
+    apart in 13C. Where one end of a C=C, C=N or amide C-N carries two equal
+    groups and the other end two different ones, the groups are marked by
+    their side, read from the coordinates. The mark is added to the isotope
+    number, which both the ranking and the substructure match respect.
+    Both groups stay equal when the other end is symmetric too, as in
+    (CH3)2C=C(CH3)2.
+    """
+    from rdkit import Chem
+    from rdkit.Chem import rdMolTransforms
+
+    marked = Chem.Mol(mol)
+    if marked.GetNumConformers() == 0:
+        return marked
+    conformer = marked.GetConformer()
+    ends = _rigid_ends(marked)
+    # A mark can make the groups at another double bond different (two
+    # exocyclic C=C on one ring), so repeat until nothing changes.
+    while ends:
+        ranks = list(Chem.CanonicalRankAtoms(marked, breakTies=False))
+        waiting, marks = [], []
+        for end in ends:
+            near, pair, far, there = end
+            if ranks[pair[0]] != ranks[pair[1]]:
+                continue  # different groups, told apart already
+            if len(there) == 2 and ranks[there[0]] == ranks[there[1]]:
+                waiting.append(end)
+                continue
+            reference = max(there, key=ranks.__getitem__)
+            angles = [
+                abs(rdMolTransforms.GetDihedralDeg(conformer, idx, near, far, reference))
+                for idx in pair
+            ]
+            if math.isnan(sum(angles)):
+                continue
+            cis = pair[0] if angles[0] < angles[1] else pair[1]
+            trans = pair[1] if cis == pair[0] else pair[0]
+            marks += [(cis, 1000), (trans, 2000)]
+        if not marks:
+            break
+        for idx, mark in marks:
+            atom = marked.GetAtomWithIdx(idx)
+            atom.SetIsotope(atom.GetIsotope() + mark)
+        ends = waiting
+    return marked
+
+
+def _isotopes(mol) -> list:
+    return sorted(atom.GetIsotope() for atom in mol.GetAtoms())
+
+
+def equivalence_classes(mol) -> list:
+    """Class of every atom; equal numbers = one signal in the spectrum."""
+    from rdkit import Chem
+
+    return list(Chem.CanonicalRankAtoms(mark_cis_trans(mol), breakTies=False))
+
+
 def map_server_atoms(server_mol, mol_h) -> dict:
     """Map server atom indices onto ``mol_h`` (both with explicit H).
 
@@ -335,7 +467,16 @@ def map_server_atoms(server_mol, mol_h) -> dict:
             "The molecule CASCADE returned does not match the structure "
             f"({server_mol.GetNumAtoms()} vs {mol_h.GetNumAtoms()} atoms)."
         )
-    match = mol_h.GetSubstructMatch(server_mol, useChirality=False)
+    # The two sides of a C=C have shifts of their own, so an atom must land on
+    # its own side. Any match will do when the sides cannot be compared (no
+    # coordinates); searching for one that cannot exist may take very long.
+    server_marked = mark_cis_trans(server_mol)
+    host_marked = mark_cis_trans(coupling.ensure_3d(mol_h))
+    match = ()
+    if _isotopes(server_marked) == _isotopes(host_marked):
+        match = host_marked.GetSubstructMatch(server_marked, useChirality=False)
+    if not match:
+        match = mol_h.GetSubstructMatch(server_mol, useChirality=False)
     if not match:
         raise CascadeError("The molecule CASCADE returned could not be matched to the structure.")
     return {server_idx: host_idx for server_idx, host_idx in enumerate(match)}
@@ -366,21 +507,22 @@ def build_result(files: dict, mol_h, nucleus: str, symmetrize_shifts: bool = Tru
     ``atom``, ``ppm``, ``confidence`` and the fields added by
     ``coupling.annotate_predictions``.
     """
-    from . import coupling
-
     rows = parse_weighted_shifts(files["weighted_shift.csv"])
-    mapping = map_server_atoms(server_molecule(files["conformers.sdf"]), mol_h)
+    server_mol = server_molecule(files["conformers.sdf"])
+    mapping = map_server_atoms(server_mol, mol_h)
 
-    shifts, confidence = {}, {}
+    server_shifts, confidence = {}, {}
     for server_idx, ppm, conf in rows:
         host_idx = mapping.get(server_idx)
         if host_idx is None:
             continue
-        shifts[host_idx] = ppm
+        server_shifts[server_idx] = ppm
         confidence[host_idx] = conf
 
+    # Averaged on the server's own geometry, the one the shifts belong to.
     if symmetrize_shifts:
-        shifts = symmetrize(shifts, coupling.symmetry_classes(mol_h))
+        server_shifts = symmetrize(server_shifts, equivalence_classes(server_mol))
+    shifts = {mapping[idx]: ppm for idx, ppm in server_shifts.items()}
 
     data = []
     target_number = 1 if nucleus == "1H" else 6

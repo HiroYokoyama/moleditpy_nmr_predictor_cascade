@@ -233,6 +233,65 @@ def test_symmetrize_averages_methyl_protons():
     assert out[2] == out[3] == out[4] == pytest.approx((1.36 + 1.14 + 1.36) / 3)
 
 
+def _groups(mol):
+    """Heavy atoms of every class that has more than one."""
+    groups = {}
+    for atom, cls in zip(mol.GetAtoms(), cc.equivalence_classes(mol)):
+        if atom.GetAtomicNum() > 1:
+            groups.setdefault(cls, set()).add(atom.GetIdx())
+    return sorted(sorted(g) for g in groups.values() if len(g) > 1)
+
+
+@pytest.mark.parametrize(
+    "smiles, equivalent",
+    [
+        # cis and trans to different groups: two signals
+        ("CC(C)=CC", []),
+        ("CC(C)=NO", []),
+        ("CN(C)C=O", []),
+        ("CC(=O)N1CCCCC1", []),
+        ("CC=C1CCCCC1", []),
+        # the second C=C of the ring makes the two halves different
+        ("CC(C)=C1CCC(=CC)CC1", []),
+        # equal groups at the other end, or fast rotation: one signal
+        ("CC(C)=C(C)C", [[0, 2, 4, 5], [1, 3]]),
+        ("CC(C)=C1CCC(C)CC1", [[0, 2], [4, 9], [5, 8]]),
+        ("CC(C)C", [[0, 2, 3]]),
+        ("CC(C)=O", [[0, 2]]),
+        ("CC(C)=C=CC", [[0, 2]]),
+        ("CN(C)c1ccccc1", [[0, 2], [4, 8], [5, 7]]),
+        ("CN(C)C(=O)OC", [[0, 2]]),
+        ("Cc1ccc(C)cc1", [[0, 5], [1, 4], [2, 3, 6, 7]]),
+    ],
+)
+def test_equivalence_classes_know_cis_from_trans(smiles, equivalent):
+    assert _groups(_embedded(smiles)) == equivalent
+
+
+def test_equivalence_classes_of_protons():
+    mol = _embedded("CC(C)=CC")
+    classes = cc.equivalence_classes(mol)
+    methyls = [
+        {classes[n.GetIdx()] for n in mol.GetAtomWithIdx(c).GetNeighbors() if n.GetAtomicNum() == 1}
+        for c in (0, 2, 4)
+    ]
+    assert [len(m) for m in methyls] == [1, 1, 1]  # a CH3 rotates: one signal
+    assert len(set.union(*methyls)) == 3  # but three different CH3
+
+    isobutene = _embedded("C=C(C)C")
+    classes = cc.equivalence_classes(isobutene)
+    assert len({classes[n.GetIdx()] for n in isobutene.GetAtomWithIdx(0).GetNeighbors()}) == 2
+
+
+def _on_same_side(mol, idx, near, far, reference):
+    """True if ``idx`` on ``near`` is cis to ``reference`` on ``far``."""
+    from rdkit.Chem import rdMolTransforms
+
+    return abs(
+        rdMolTransforms.GetDihedralDeg(mol.GetConformer(), idx, near, far, reference)
+    ) < 90
+
+
 # ---------------------------------------------------------------------------
 # Whole round trip
 # ---------------------------------------------------------------------------
@@ -279,6 +338,71 @@ def test_predict_without_symmetrizing_keeps_raw_values():
         opener=FakeServer(archive=archive), symmetrize_shifts=False,
     )
     assert sorted(d["ppm"] for d in result["data"]) == [1.0] * 5 + [2.0]
+
+
+@pytest.mark.parametrize("seed", [1, 2, 3, 4])
+@pytest.mark.parametrize("averaged", [True, False])
+def test_methyls_of_a_prenyl_group_keep_their_own_shifts(seed, averaged):
+    """2-Methyl-2-butene: 17.3 ppm cis to the third CH3, 25.7 ppm trans to it."""
+    server_mol = _embedded("CC(C)=CC")
+    cis, trans = (0, 2) if _on_same_side(server_mol, 0, 1, 3, 4) else (2, 0)
+    archive = make_archive(server_mol, {cis: 17.3, trans: 25.7, 1: 131.4, 3: 118.4, 4: 13.4})
+    host = _embedded("CC=C(C)C", seed=seed)  # =C is atom 2, its methyls 3 and 4
+    result = cc.predict(
+        host, "13C", opener=FakeServer(archive=archive), symmetrize_shifts=averaged
+    )
+    ppm = {item["idx"]: item["ppm"] for item in result["data"]}
+    for idx in (3, 4):
+        assert ppm[idx] == (17.3 if _on_same_side(host, idx, 2, 1, 0) else 25.7)
+
+
+def test_equal_sides_of_two_prenyl_groups_are_still_averaged():
+    """Phorone has two equivalent (CH3)2C= groups: two methyl signals."""
+    server_mol = _embedded("CC(C)=CC(=O)C=C(C)C")
+    ends = [((0, 2), 1, 3, 4), ((8, 9), 7, 6, 4)]
+    shifts, expected = {}, {}
+    for offset, (methyls, near, far, carbonyl) in zip((-0.5, 0.5), ends):
+        for idx in methyls:
+            base = 20.0 if _on_same_side(server_mol, idx, near, far, carbonyl) else 28.0
+            shifts[idx] = base + offset
+            expected[idx] = base
+    assert sorted(expected.values()) == [20.0, 20.0, 28.0, 28.0]
+    archive = make_archive(server_mol, shifts)
+    result = cc.predict(server_mol, "13C", opener=FakeServer(archive=archive))
+    assert {item["idx"]: item["ppm"] for item in result["data"]} == pytest.approx(expected)
+
+
+def test_vinyl_protons_get_the_shift_of_their_own_side():
+    server_mol = _embedded("C=CC#N")
+    protons = [n.GetIdx() for n in server_mol.GetAtomWithIdx(0).GetNeighbors() if n.GetAtomicNum() == 1]
+    shifts = {i: 6.1 if _on_same_side(server_mol, i, 0, 1, 2) else 6.2 for i in protons}
+    archive = make_archive(server_mol, shifts)
+    for seed in (1, 2, 3, 4):
+        host = _embedded("N#CC=C", seed=seed)
+        result = cc.predict(host, "1H", opener=FakeServer(archive=archive))
+        assert len(result["data"]) == 2
+        for item in result["data"]:
+            cis = _on_same_side(host, item["idx"], 3, 2, 1)
+            assert item["ppm"] == (6.1 if cis else 6.2)
+            # cis to CN is trans to the third proton
+            assert item["j_text"].startswith("17.0" if cis else "10.0")
+
+
+def test_atoms_are_matched_when_the_sides_are_unknown(monkeypatch):
+    """No 3D structure for the host: any match is better than none."""
+    monkeypatch.setattr(cc.coupling, "ensure_3d", lambda mol: mol)
+    host = Chem.AddHs(Chem.MolFromSmiles("CC=C(C)C"))
+    mapping = cc.map_server_atoms(_embedded("CC(C)=CC"), host)
+    assert mapping[1] == 2 and {mapping[0], mapping[2]} == {3, 4}
+
+
+def test_flat_drawing_can_still_be_matched():
+    server_mol = _embedded("CC(C)=CC")
+    archive = make_archive(server_mol, {0: 17.3, 2: 25.7})
+    result = cc.predict(
+        Chem.MolFromSmiles("CC(C)=CC"), "13C", opener=FakeServer(archive=archive)
+    )
+    assert sorted(item["ppm"] for item in result["data"]) == [17.3, 25.7]
 
 
 def test_predict_sends_stereo_read_from_3d():
