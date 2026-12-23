@@ -30,7 +30,7 @@ _worker = None
 class PredictDialog(QDialog):
     """Nucleus choice plus an explicit statement of what leaves the computer."""
 
-    def __init__(self, parent, settings, smiles):
+    def __init__(self, parent, settings, smiles, drawing_changed=False):
         super().__init__(parent)
         self.setWindowTitle("NMR Prediction (CASCADE)")
         self.setMinimumWidth(540)
@@ -75,6 +75,15 @@ class PredictDialog(QDialog):
         self.smiles_edit = QLineEdit(smiles)
         self.smiles_edit.setReadOnly(True)
         layout.addWidget(self.smiles_edit)
+
+        self.drawing_label = QLabel(
+            "<b>The 2D drawing is a different structure.</b> The 3D structure "
+            "above is predicted; convert the drawing to 3D first to predict it."
+        )
+        self.drawing_label.setWordWrap(True)
+        self.drawing_label.setStyleSheet("color: #c0392b;")
+        self.drawing_label.setVisible(bool(drawing_changed))
+        layout.addWidget(self.drawing_label)
 
         buttons = QDialogButtonBox()
         self.send_button = buttons.addButton("Send && Predict", QDialogButtonBox.ButtonRole.AcceptRole)
@@ -136,6 +145,12 @@ class PredictWorker(QThread):
             self.finished_signal.emit(result)
 
 
+def _drawn_molecule(mw):
+    """The 2D drawing as an RDKit molecule, None if there is none."""
+    data = getattr(getattr(mw, "state_manager", None), "data", None)
+    return data.to_rdkit_mol() if getattr(data, "atoms", None) else None
+
+
 def start_prediction(context):
     """Menu entry: confirm, predict in the background, open the result."""
     global _worker
@@ -152,11 +167,12 @@ def start_prediction(context):
 
     try:
         smiles = cascade_client.to_smiles(cascade_client.prepare_molecule(mol))
+        changed = cascade_client.drawing_differs(_drawn_molecule(mw), mol)
     except cascade_client.CascadeError as exc:
         QMessageBox.warning(mw, PLUGIN_NAME, str(exc))
         return
 
-    dialog = PredictDialog(mw, load_settings(), smiles)
+    dialog = PredictDialog(mw, load_settings(), smiles, changed)
     if not dialog.exec():
         return
     settings = dialog.chosen_settings()
